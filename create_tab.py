@@ -37,7 +37,21 @@ def _valid_color(c):
 def _faculty_crud(faculty_df, alloc_df):
     fac = faculty_frame(faculty_df)
     st.markdown("#### Faculty (the only source for names, colours and arrival times)")
-    st.dataframe(fac, use_container_width=True, hide_index=True)
+    event = st.dataframe(
+        fac,
+        use_container_width=True,
+        hide_index=True,
+        on_select="rerun",
+        selection_mode="multi-row",
+        key="faculty_select_table",
+    )
+    selected_rows = event.selection.rows
+    if selected_rows:
+        selected_df = fac.iloc[selected_rows]
+        st.caption(
+            f"Selected {len(selected_rows)} row(s): "
+            f"{', '.join(selected_df['Faculty'].astype(str).tolist())}"
+        )
     with st.expander("Set max weekly hours for everyone"):
         cap = st.number_input("Max weekly hours", 1, 40, 18, key="fac_bulk_cap")
         if st.button("Apply to all faculty", key="fac_bulk_btn"):

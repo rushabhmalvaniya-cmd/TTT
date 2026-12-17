@@ -849,7 +849,7 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
     active_slots, display_slots, break_label = build_time_slots(start_time, int(num_slots), int(slot_mins), has_break, int(break_after), int(break_mins))
     st.caption(f"Generated Time Slots: `{' | '.join(display_slots)}`")
 
-    if st.button("⚡ Auto-Generate Master Timetable", type="primary"):
+    if st.button(":material/bolt: Auto-Generate Master Timetable", type="primary"):
         new_tt, info = generate_timetable(alloc_df, rooms_df, active_slots, faculty_df)
         if isinstance(info, str):
             st.error(info)
