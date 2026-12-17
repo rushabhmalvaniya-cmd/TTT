@@ -1,6 +1,6 @@
 import pandas as pd
 import streamlit as st
-from db import save_table
+from db import load_table, save_table
 from timeshift import can_teach
 
 def suggest_faculty(tt_df, faculty_df, day, slot, subject):

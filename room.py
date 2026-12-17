@@ -1,5 +1,5 @@
 import streamlit as st
-from db import save_table
+from db import load_table, save_table
 
 def render_rooms_page(rooms_df):
     st.subheader("Manage Classrooms & Labs")

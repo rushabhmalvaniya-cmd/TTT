@@ -1,7 +1,7 @@
-"""Clickable timetable grid with a suggestions panel."""
+"""Timetable grid: click for suggestions, drag to move or swap, undo."""
 import pandas as pd
 import streamlit as st
-from db import save_table
+from db import load_table, save_table
 from smartsuggestion import suggest_faculty
 from timeshift import can_teach, check_clash, get_fac_colors
 
@@ -15,24 +15,41 @@ tr.divs th { top: 31px; background: #3f3f46; }
 th.time { z-index: 4; background: #18181b; }
 .end { border-right: 3px solid #71717a; }
 .brk { background: #fef3c7; color: #92400e; font-weight: 700; letter-spacing: 2px; height: 26px; }
-button { all: unset; box-sizing: border-box; display: block; width: 100%; min-width: 82px; min-height: 58px;
-         padding: 4px 6px; cursor: pointer; line-height: 1.3; }
-button:hover { box-shadow: inset 0 0 0 2px #a1a1aa; }
-button:focus-visible, button.sel { box-shadow: inset 0 0 0 3px #2563eb; }
-button.empty { color: #a1a1aa; font-size: 18px; }
-button.dim { opacity: .25; }
+.cell { box-sizing: border-box; display: block; width: 100%; min-width: 82px; min-height: 58px;
+        padding: 4px 6px; cursor: pointer; line-height: 1.3; user-select: none; }
+.cell[draggable="true"] { cursor: grab; }
+.cell:hover { box-shadow: inset 0 0 0 2px #a1a1aa; }
+.cell:focus-visible, .cell.sel { outline: none; box-shadow: inset 0 0 0 3px #2563eb; }
+.cell.empty { color: #a1a1aa; font-size: 18px; line-height: 50px; }
+.cell.dim { opacity: .25; }
+.cell.ok { background: #bbf7d0; box-shadow: inset 0 0 0 2px #16a34a; }
+.cell.bad { background: #fecaca; box-shadow: inset 0 0 0 2px #dc2626; }
+.hint { font: 12px system-ui, sans-serif; color: #71717a; min-height: 18px; margin-bottom: 4px; }
 b { display: block; } span { display: block; font-size: 11px; color: #52525b; }
 """
 
 JS = """
 export default function ({ data, parentElement, setTriggerValue }) {
     let root = parentElement.querySelector(".wrap");
+    let hint = parentElement.querySelector(".hint");
     if (!root) {
+        hint = document.createElement("div");
+        hint.className = "hint";
+        parentElement.appendChild(hint);
         root = document.createElement("div");
         root.className = "wrap";
         parentElement.appendChild(root);
     }
-    const { days, divs, rows, cells, selected } = data;
+  const { days, divs, rows, cells, selected, moves } = data;
+    const help = "Drag a lecture to move or swap it. Green is allowed, red is not.";
+    const nodes = {};
+    let source = null;
+    const clearMarks = () => {
+        source = null;
+        Object.values(nodes).forEach((n) => n.classList.remove("ok", "bad"));
+        hint.textContent = help;
+    };
+    hint.textContent = help;
     const el = (tag, text, cls) => {
         const node = document.createElement(tag);
         if (text !== undefined) node.textContent = text;
@@ -65,19 +82,53 @@ export default function ({ data, parentElement, setTriggerValue }) {
                 const id = `${day}|${slot}|${div}`;
                 const cell = cells[id];
                 const td = el("td", undefined, edge(i));
-                const btn = el("button");
-                btn.type = "button";
+                                const btn = el("div", undefined, "cell");
+                nodes[id] = btn;
+                btn.tabIndex = 0;
+                btn.setAttribute("role", "button");
                 btn.setAttribute("aria-label", `${day} ${slot} division ${div}`);
                 if (cell) {
                     btn.append(el("b", cell.subject), el("span", cell.faculty), el("span", cell.room));
                     td.style.background = cell.color;
                     if (cell.dim) btn.classList.add("dim");
+                    btn.draggable = true;
+                    btn.ondragstart = (e) => {
+                        source = id;
+                        e.dataTransfer.setData("text/plain", id);
+                        e.dataTransfer.effectAllowed = "move";
+                        Object.entries(moves[id] || {}).forEach(([target, reason]) => {
+                            if (nodes[target]) nodes[target].classList.add(reason ? "bad" : "ok");
+                        });
+                    };
+                    btn.ondragend = clearMarks;
                 } else {
                     btn.textContent = "+";
                     btn.classList.add("empty");
                 }
+                btn.ondragover = (e) => {
+                    if (!source || source === id) return;
+                    const reason = (moves[source] || {})[id];
+                    if (reason === "") {
+                        e.preventDefault();
+                        hint.textContent = cell ? "Drop to swap" : "Drop to move here";
+                    } else {
+                        hint.textContent = reason || "Keep the lecture in its own division column";
+                    }
+                };
+                btn.ondrop = (e) => {
+                    e.preventDefault();
+                    const from = source;
+                    clearMarks();
+                    if (from) setTriggerValue("move", { from, to: id });
+                };
                 if (id === selected) btn.classList.add("sel");
                 btn.onclick = () => setTriggerValue("cell", { day, slot, div });
+                btn.onkeydown = (e) => {
+                    if (e.key === "Enter" || e.key === " ") {
+                        e.preventDefault();
+                        btn.onclick();
+                    }
+                };
                 td.appendChild(btn);
                 tr.appendChild(td);
             }));
@@ -101,10 +152,113 @@ def _remember_click(key, sem):
         st.session_state["sel_cell"] = {**cell, "sem": sem}
 
 
-def _save(df, action, details):
+def _snapshot(df):
+    return df.astype(str).values.tolist()
+
+
+def _commit(df, action, details):
+    """Save the timetable and remember the previous one for Undo."""
+    before = load_table("timetable")
     save_table("timetable", df, action, details)
+    history = st.session_state.setdefault("tt_history", [])
+    history.append((before, _snapshot(load_table("timetable")), details))
+    del history[:-30]
+
+
+def _save(df, action, details):
+    _commit(df, action, details)
     st.rerun()
 
+
+def _undo():
+    history = st.session_state.get("tt_history", [])
+    if not history:
+        return
+    before, after, details = history.pop()
+    if _snapshot(load_table("timetable")) != after:
+        history.clear()
+        st.session_state["grid_msg"] = "Undo cancelled: the timetable was changed outside the grid."
+        return
+    save_table("timetable", before, "UNDO", f"Undid: {details}")
+    st.session_state["grid_msg"] = f"Undone: {details}"
+
+
+def _room_lists(rooms_df):
+    lists = {}
+    for _, r in rooms_df.iterrows():
+        lists.setdefault(str(r["Type"]).strip().lower(), []).append(str(r["Room"]).strip())
+    return lists
+
+
+def _index_by_slot(lessons):
+    by_slot = {}
+    for i, r in lessons.items():
+        by_slot.setdefault((r["Day"], r["Slot"]), []).append(i)
+    return by_slot
+
+
+def _plan_move(lessons, by_slot, rooms, starts, src, day, slot):
+    """Returns ({row: (day, slot, room)}, "") if allowed, else ({}, reason)."""
+    a = lessons[src]
+    if (a["Day"], a["Slot"]) == (day, slot):
+        return {}, "It is already here"
+    dest = next((i for i in by_slot.get((day, slot), [])
+                 if lessons[i]["Semester"] == a["Semester"] and lessons[i]["Division"] == a["Division"]), None)
+    moving = [(src, day, slot)]
+    if dest is not None:
+        moving.append((dest, a["Day"], a["Slot"]))
+
+    changes = {}
+    for i, d, s in moving:
+        r = lessons[i]
+        fac = r["Faculty"]
+        others = [lessons[j] for j in by_slot.get((d, s), []) if j not in (src, dest)]
+        if not can_teach(starts.get(fac, ""), s):
+            return {}, f"{fac} arrives at {starts[fac]}"
+        for o in others:
+            if o["Faculty"] == fac:
+                return {}, f"{fac} is teaching {o['Sem_Div']} on {d} at {s}"
+        for o in others:
+            if o["Semester"] == r["Semester"] and o["Type"] != r["Type"]:
+                return {}, f"{d} {s} already has {o['Type']} classes in {r['Semester']}"
+        used = {o["Room"] for o in others}
+        room = r["Room"]
+        if room in used:
+            room = next((x for x in rooms.get(r["Type"].lower(), []) if x not in used), None)
+            if room is None:
+                return {}, f"No free {r['Type'].lower()} room on {d} at {s}"
+        changes[i] = (d, s, room)
+    return changes, ""
+
+
+def _drop(key, sem, rooms_df, faculty_df):
+    move = st.session_state[key].move
+    if not move:
+        return
+    day, slot, div = move["from"].split("|")
+    to_day, to_slot, to_div = move["to"].split("|")
+    if div != to_div:
+        return
+    tt = load_table("timetable")
+    lessons = tt.to_dict("index")
+    src = next((i for i, r in lessons.items() if (r["Day"], r["Slot"], r["Semester"], r["Division"])
+                == (day, slot, sem, div)), None)
+    if src is None:
+        return
+    changes, reason = _plan_move(lessons, _index_by_slot(lessons), _room_lists(rooms_df),
+                                 _start_times(faculty_df), src, to_day, to_slot)
+    if reason:
+        st.session_state["grid_msg"] = reason
+        return
+    r = lessons[src]
+    details = f"{r['Sem_Div']} {r['Subject']}: {day} {slot} -> {to_day} {to_slot}"
+    if len(changes) == 2:
+        details += " (swapped)"
+    for i, (d, s, room) in changes.items():
+        tt.loc[i, ["Day", "Slot", "Room"]] = [d, s, room]
+    _commit(tt, "GRID_MOVE", details)
+    st.session_state["sel_cell"] = {"day": to_day, "slot": to_slot, "div": div, "sem": sem}
+    st.session_state["grid_msg"] = details
 
 def _free_rooms(tt_df, rooms_df, day, slot, lesson_type):
     busy = set(tt_df[(tt_df["Day"] == day) & (tt_df["Slot"] == slot)]["Room"])
@@ -209,6 +363,12 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
                 sems, divs_shown, days, faculty_filter):
     if faculty_df is None:
         faculty_df = pd.DataFrame()
+    message = st.session_state.pop("grid_msg", None)
+    if message:
+        st.toast(message)
+    history = st.session_state.get("tt_history", [])
+    st.button("↩ Undo", on_click=_undo, disabled=not history,
+    help=f"Undo: {history[-1][2]}" if history else "Nothing to undo yet")
     hidden = set(tt_df["Slot"]) - set(display_slots)
     if hidden:
         st.warning("Some saved lectures use other time slots, so they are not shown. "
@@ -239,6 +399,19 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
         for _, r in sem_df.iterrows()
     }
 
+    # For every lecture shown: which cells of its own division can take it
+    lessons = tt_df.to_dict("index")
+    by_slot, rooms, starts = _index_by_slot(lessons), _room_lists(rooms_df), _start_times(faculty_df)
+    moves = {}
+    for i, r in sem_df.iterrows():
+        if r["Day"] not in days or r["Division"] not in divs:
+            continue
+        moves[f"{r['Day']}|{r['Slot']}|{r['Division']}"] = {
+            f"{d}|{s}|{r['Division']}": _plan_move(lessons, by_slot, rooms, starts, i, d, s)[1]
+            for d in days for s in display_slots
+            if s != break_label and (d, s) != (r["Day"], r["Slot"])
+        }
+
     left, right = st.columns([4, 1.3])
     with left:
         key = f"grid_{sem}"
@@ -249,9 +422,11 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
                 "divs": divs,
                 "rows": [{"slot": s, "isBreak": s == break_label} for s in display_slots],
                 "cells": cells,
+                "moves": moves,
                 "selected": f"{sel['day']}|{sel['slot']}|{sel['div']}" if sel else None,
             },
             on_cell_change=lambda: _remember_click(key, sem),
+            on_move_change=lambda: _drop(key, sem, rooms_df, faculty_df),
         )
     with right:
         with st.container(border=True):
