@@ -42,7 +42,7 @@ def init_db():
         pd.DataFrame(columns=["Room", "Type"]).to_sql("rooms", conn, if_exists="replace", index=False)
         add_log("INIT", "Initialized empty rooms table.", conn)
     if "faculty" not in existing:
-        pd.DataFrame(columns=["Faculty", "Max_Weekly_Hours", "Color", "Start_Slot"]).to_sql("faculty", conn, if_exists="replace", index=False)
+        pd.DataFrame(columns=["Faculty", "Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot"]).to_sql("faculty", conn, if_exists="replace", index=False)
         add_log("INIT", "Initialized empty faculty table.", conn)
     if "timetable" not in existing:
         pd.DataFrame(columns=[
@@ -64,4 +64,23 @@ def save_table(table_name, df, log_action=None, log_details=None):
     df.to_sql(table_name, conn, if_exists="replace", index=False)
     if log_action and log_details:
         add_log(log_action, log_details, conn)
+    conn.close()
+
+def get_setting(key, default=None):
+    conn = get_conn()
+    try:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    conn.close()
+    return row[0] if row else default
+
+
+def set_setting(key, value):
+    conn = get_conn()
+    conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+    conn.execute("INSERT INTO settings (key, value) VALUES (?, ?) "
+                 "ON CONFLICT(key) DO UPDATE SET value = excluded.value", (key, str(value)))
+    conn.commit()
+    add_log("SETTING", f"{key} = {value}", conn)
     conn.close()

@@ -288,7 +288,8 @@ def _filled_panel(idx, tt_df, rooms_df, faculty_df, day, slot):
         pick = st.selectbox(
             "Free faculty (best match first)",
             list(info),
-            format_func=lambda f: f"{f}: {info[f]['Remaining_Hrs']} hrs left"
+            format_func=lambda f: f"{f}" + (f" ({info[f]['Full_Name']})" if info[f].get("Full_Name") else "")
+            + f": {info[f]['Remaining_Hrs']} hrs left"
             + (", teaches this subject" if info[f]["Subject_Match"] == "Yes" else ""),
             key=f"fac_{day}_{slot}_{idx}",
         )
@@ -321,7 +322,10 @@ def _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div):
     here = tt_df[(tt_df["Semester"] == sem) & (tt_df["Day"] == day) & (tt_df["Slot"] == slot)]
     locked = here["Type"].iloc[0] if not here.empty else None
 
+    extra = st.checkbox("Allow extra lecture (beyond weekly hours)",
+                        key=f"extra_{sem_div}_{day}_{slot}")
     options = []
+    skipped = []
     mine = alloc_df[(alloc_df["Semester"].astype(str).str.strip() == sem)
                     & (alloc_df["Division"].astype(str).str.strip() == div)]
     for _, a in mine.iterrows():
@@ -329,34 +333,50 @@ def _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div):
         done = ((tt_df["Sem_Div"] == sem_div) & (tt_df["Subject"] == subj)
                 & (tt_df["Faculty"] == fac) & (tt_df["Type"] == kind)).sum()
         left = int(a["Weekly_Hours"]) - int(done)
-        if left <= 0 or (locked and kind != locked) or not can_teach(starts.get(fac, ""), slot):
+        if left <= 0 and not extra:
+            skipped.append(f"{subj} ({fac}): all hours placed")
+            continue
+        if locked and kind != locked:
+            skipped.append(f"{subj} ({fac}): {kind} not allowed, this slot is {locked}")
+            continue
+        if not can_teach(starts.get(fac, ""), slot):
+            skipped.append(f"{subj} ({fac}): arrives at {starts.get(fac, '')}")
             continue
         rooms = _free_rooms(tt_df, rooms_df, day, slot, kind)
-        if rooms and not check_clash(tt_df, day, slot, sem_div, fac, rooms[0]):
-            options.append((subj, fac, kind, left, rooms))
-
+        if not rooms:
+            skipped.append(f"{subj} ({fac}): no free {kind.lower()} room")
+            continue
+        if check_clash(tt_df, day, slot, sem_div, fac, rooms[0]):
+            skipped.append(f"{subj} ({fac}): {fac} is busy at this time")
+            continue
+        options.append((subj, fac, kind, left, rooms))
+        
     st.markdown("**Add a lecture**")
     if locked:
         st.caption(f"Only {locked} fits here, because this semester already has {locked} in this slot.")
     if not options:
-        st.caption("Nothing fits: all hours are placed, or the faculty or rooms are not free.")
+        st.caption("Nothing can be added here:")
+        for line in skipped:
+            st.caption(f"• {line}")
         return
 
     i = st.selectbox(
         "Lectures that still need hours",
         range(len(options)),
-        format_func=lambda n: f"{options[n][0]} · {options[n][1]} ({options[n][3]} hrs left)",
+        format_func=lambda n: f"{options[n][0]} · {options[n][1]} ("
+        + (f"{options[n][3]} hrs left)" if options[n][3] > 0 else "extra)"),
         key=f"add_{sem_div}_{day}_{slot}",
     )
-    subj, fac, kind, _, rooms = options[i]
+    subj, fac, kind, left, rooms = options[i]
     room = st.selectbox("Room", rooms, key=f"add_room_{sem_div}_{day}_{slot}_{kind}")
     if st.button("Add lecture", key=f"add_btn_{sem_div}_{day}_{slot}", type="primary"):
         new_row = pd.DataFrame([{
             "Day": day, "Slot": slot, "Semester": sem, "Division": div, "Sem_Div": sem_div,
             "Subject": subj, "Type": kind, "Faculty": fac, "Room": room,
         }])
-        _save(pd.concat([tt_df, new_row], ignore_index=True), "GRID_ADD",
-              f"{day} {slot} | {sem_div} | {subj} ({fac} | {room})")
+        _save(pd.concat([tt_df, new_row], ignore_index=True),
+              "GRID_ADD_EXTRA" if left <= 0 else "GRID_ADD",
+              f"{day} {slot} | {sem_div} | {subj} ({fac} | {room})" + (" [extra]" if left <= 0 else ""))
 
 
 def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_label,

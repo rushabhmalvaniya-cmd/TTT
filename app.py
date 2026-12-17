@@ -1,15 +1,24 @@
 import pandas as pd
 import streamlit as st
 
-from db import DB_PATH, init_db, load_table, save_table
+from db import DB_PATH, init_db, load_table, save_table, set_setting
+from loadmath import get_weeks, infer_weeks, weekly_hours
 from room import render_rooms_page
 from timeshift import render_timeshift_page
 from smartsuggestion import render_suggestions_page
 from load_tracker import render_load_tracker_page
 from changeLogs import render_logs_page
+from create_tab import faculty_frame, render_create_tab
 
 st.set_page_config(page_title="Faculty Load & Auto Timetable", layout="wide")
 init_db()
+
+PASTEL_COLORS = [
+    "#FFE4E1", "#E0F7FA", "#E8F5E9", "#FFF9C4", "#F3E5F5",
+    "#E3F2FD", "#FFECB3", "#FCE4EC", "#F1F8E9", "#EDE7F6",
+    "#DCEDC8", "#D1C4E9", "#B2EBF2", "#FFCCBC", "#CFD8DC",
+]
+
 
 def import_full_excel(uploaded_file):
     try:
@@ -27,6 +36,11 @@ def import_full_excel(uploaded_file):
         if "Division Wise" not in sheet_names:
             return None, f"Saved raw tabs, but 'Division Wise' sheet not found. Found: {sheet_names}"
 
+        weeks = infer_weeks(pd.read_excel(uploaded_file, sheet_name=sheet_names[0], header=None)) or get_weeks()
+        if weeks is None:
+            return None, ("Could not read the teaching weeks from the Load Count Sheet (Total / Per Week Load). "
+                          "Set them in the Create tab first, then import again.")
+
         df = pd.read_excel(uploaded_file, sheet_name="Division Wise", header=None)
         rows = []
         blocks = [
@@ -43,7 +57,7 @@ def import_full_excel(uploaded_file):
                 load_val = pd.to_numeric(df.iloc[r, load_col], errors="coerce")
                 sem_load = int(load_val) if pd.notna(load_val) else 30
                 sub_type = "Lab" if ("-P" in subj_str.upper() or "PRACTICAL" in subj_str.upper() or "LAB" in subj_str.upper()) else "Theory"
-                weekly_hrs = max(1, round(sem_load / 15))
+                weekly_hrs = weekly_hours(sem_load, weeks)
                 for d_col, d_name in div_cols:
                     if d_col < df.shape[1]:
                         fac = df.iloc[r, d_col]
@@ -59,6 +73,7 @@ def import_full_excel(uploaded_file):
                             })
         if not rows:
             return None, "Raw tabs saved, but could not detect faculty rows in 'Division Wise'."
+        set_setting("weeks_per_semester", f"{weeks:g}")
         return pd.DataFrame(rows), None
     except Exception as e:
         return None, f"Excel parsing error: {type(e).__name__}: {e}"
@@ -86,66 +101,53 @@ faculty_df = load_table("faculty")
 tt_df = load_table("timetable")
 
 if page == "1. Dashboard (3 Excel Tabs & Upload)":
-    st.subheader("Upload Subject Allocation Excel (Same 3-Tab Layout)")
-    uploaded = st.file_uploader("Upload your 'Copy of Subject Allocation (1).xlsx'", type=["xlsx"])
-    if uploaded is not None:
-        if st.button("Import All 3 Tabs & Parse Allocation", type="primary"):
-            parsed, err = import_full_excel(uploaded)
-            if err:
-                st.warning(err)
-            else:
-                save_table("allocations", parsed, "IMPORT_EXCEL", f"Imported 3 tabs & {len(parsed)} allocations from '{uploaded.name}'")
-                existing = set(faculty_df["Faculty"].tolist()) if not faculty_df.empty else set()
-                new_facs = [f for f in parsed["Faculty"].unique() if f not in existing]
-                PASTEL_COLORS = [
-                    "#FFE4E1", "#E0F7FA", "#E8F5E9", "#FFF9C4", "#F3E5F5",
-                    "#E3F2FD", "#FFECB3", "#FCE4EC", "#F1F8E9", "#EDE7F6",
-                    "#DCEDC8", "#D1C4E9", "#B2EBF2", "#FFCCBC", "#CFD8DC",
-                ]
-                if new_facs:
-                    base_idx = len(faculty_df)
-                    extra = pd.DataFrame([
-                        {
-                            "Faculty": f,
-                            "Max_Weekly_Hours": 16,
-                            "Color": PASTEL_COLORS[(base_idx + i) % len(PASTEL_COLORS)],
-                            "Start_Slot": "",
-                        }
-                        for i, f in enumerate(new_facs)
-                    ])
-                    save_table("faculty", pd.concat([faculty_df, extra], ignore_index=True), "ADD_FACULTY", f"Auto-added: {', '.join(new_facs)}")
-                st.success(f"Saved all 3 tabs and {len(parsed)} allocations to SQLite!")
-                st.rerun()
+    tab_upload, tab_create = st.tabs(["📤 Upload Excel", "✍️ Create (no Excel)"])
 
-    meta_df = load_table("raw_sheets_meta")
-    if not meta_df.empty:
-        st.markdown("### Uploaded Excel View (Exact 3-Tab Layout)")
-        tabs = st.tabs(meta_df["sheet_name"].tolist())
-        for i, (_, mrow) in enumerate(meta_df.iterrows()):
-            with tabs[i]:
-                st.dataframe(load_table(f"raw_sheet_{int(mrow['idx'])}"), use_container_width=True, height=420)
-    else:
-        st.info("Upload your Excel file above to view all 3 original tabs here.")
+    with tab_create:
+        render_create_tab(faculty_df, alloc_df)
 
-    with st.expander("✏️ Edit Parsed Allocation Table & Faculty Limits"):
+    with tab_upload:
+        st.subheader("Upload Subject Allocation Excel (Same 3-Tab Layout)")
+        uploaded = st.file_uploader("Upload your 'Copy of Subject Allocation (1).xlsx'", type=["xlsx"])
+        if uploaded is not None:
+            if st.button("Import All 3 Tabs & Parse Allocation", type="primary"):
+                parsed, err = import_full_excel(uploaded)
+                if err:
+                    st.warning(err)
+                else:
+                    save_table("allocations", parsed, "IMPORT_EXCEL", f"Imported 3 tabs & {len(parsed)} allocations from '{uploaded.name}'")
+                    existing = set(faculty_df["Faculty"].tolist()) if not faculty_df.empty else set()
+                    new_facs = [f for f in parsed["Faculty"].unique() if f not in existing]
+                    if new_facs:
+                        base_idx = len(faculty_df)
+                        extra = pd.DataFrame([
+                            {
+                                "Faculty": f,
+                                "Full_Name": "",
+                                "Max_Weekly_Hours": 16,
+                                "Color": PASTEL_COLORS[(base_idx + i) % len(PASTEL_COLORS)],
+                                "Start_Slot": "",
+                            }
+                            for i, f in enumerate(new_facs)
+                        ])
+                        save_table("faculty", pd.concat([faculty_frame(faculty_df), extra], ignore_index=True), "ADD_FACULTY", f"Auto-added: {', '.join(new_facs)}")
+                    st.success(f"Saved all 3 tabs and {len(parsed)} allocations to SQLite!")
+                    st.rerun()
+
+        meta_df = load_table("raw_sheets_meta")
+        if not meta_df.empty:
+            st.markdown("### Uploaded Excel View (Exact 3-Tab Layout)")
+            tabs = st.tabs(meta_df["sheet_name"].tolist())
+            for i, (_, mrow) in enumerate(meta_df.iterrows()):
+                with tabs[i]:
+                    st.dataframe(load_table(f"raw_sheet_{int(mrow['idx'])}"), use_container_width=True, height=420)
+        else:
+            st.info("Upload your Excel file above to view all 3 original tabs here.")
+
+    with st.expander("✏️ Bulk edit allocation table"):
         edited_alloc = st.data_editor(alloc_df, num_rows="dynamic", use_container_width=True)
         if st.button("Save Allocation Changes"):
             save_table("allocations", edited_alloc, "UPDATE_ALLOCATIONS", f"Updated allocations ({len(edited_alloc)} rows)")
-            st.success("Saved to SQLite.")
-            st.rerun()
-
-        PASTEL_COLORS = [
-            "#FFE4E1", "#E0F7FA", "#E8F5E9", "#FFF9C4", "#F3E5F5",
-            "#E3F2FD", "#FFECB3", "#FCE4EC", "#F1F8E9", "#EDE7F6",
-            "#DCEDC8", "#D1C4E9", "#B2EBF2", "#FFCCBC", "#CFD8DC",
-        ]
-        if "Color" not in faculty_df.columns:
-            faculty_df["Color"] = [PASTEL_COLORS[i % len(PASTEL_COLORS)] for i in range(len(faculty_df))]
-        if "Start_Slot" not in faculty_df.columns:
-            faculty_df["Start_Slot"] = ""
-        edited_fac = st.data_editor(faculty_df, num_rows="dynamic", use_container_width=True)
-        if st.button("Save Faculty Limits"):
-            save_table("faculty", edited_fac, "UPDATE_FACULTY", f"Updated faculty limits ({len(edited_fac)} faculty)")
             st.success("Saved to SQLite.")
             st.rerun()
 

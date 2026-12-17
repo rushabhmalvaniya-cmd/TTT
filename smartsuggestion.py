@@ -18,8 +18,10 @@ def suggest_faculty(tt_df, faculty_df, day, slot, subject):
         rem = max_h - cur_h
         is_expert = f in subj_experts
         score = (100 if is_expert else 0) + rem * 2
+        full = row.get("Full_Name", "")
         candidates.append({
             "Faculty": f,
+            "Full_Name": "" if pd.isna(full) else str(full),
             "Current_Weekly_Hrs": cur_h,
             "Max_Hrs": max_h,
             "Remaining_Hrs": rem,
