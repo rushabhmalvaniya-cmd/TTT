@@ -1,6 +1,7 @@
 import pandas as pd
 import streamlit as st
 from db import save_table
+from timeshift import can_teach
 
 def suggest_faculty(tt_df, faculty_df, day, slot, subject):
     busy_now = set(tt_df[(tt_df["Day"] == day) & (tt_df["Slot"] == slot)]["Faculty"].tolist())
@@ -11,7 +12,7 @@ def suggest_faculty(tt_df, faculty_df, day, slot, subject):
     for _, row in faculty_df.iterrows():
         f = row["Faculty"]
         max_h = int(row["Max_Weekly_Hours"])
-        if f in busy_now:
+        if f in busy_now or not can_teach(row.get("Start_Slot", ""), slot):
             continue
         cur_h = current_loads.get(f, 0)
         rem = max_h - cur_h
