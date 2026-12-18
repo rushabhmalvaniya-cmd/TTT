@@ -125,6 +125,46 @@ def split_week_hours(alloc_df, rotate=True):
         w2.append(b)
     return w1, w2
 
+def weekly_plan(alloc_df, rotate=True, topup=True, week=1):
+    """Lectures per week for every row of alloc_df, for week 1 or week 2.
+    1) 2-week rotation of fractional hours (split_week_hours).
+    2) topup: a division whose weekly load is below MIN_DIV_PER_DAY x 6 days gets extra lectures so that it teaches
+       4+ lectures on EVERY day. The extras go to theory subjects (2 lectures at a time) of the least loaded faculty,
+       and the subjects that get them this week are different from the ones next week (they take turns)."""
+    w1, w2 = split_week_hours(alloc_df, rotate)
+    df = alloc_df.reset_index(drop=True)
+    goal = MIN_DIV_PER_DAY * len(DAYS)
+    groups = {}
+    for i, r in df.iterrows():
+        groups.setdefault((str(r["Semester"]).strip(), str(r["Division"]).strip()), []).append(i)
+
+    def add_extras(base, skip):
+        hrs, got = list(base), set()
+        fac_load = {}
+        for i, r in df.iterrows():
+            fac_load[str(r["Faculty"]).strip()] = fac_load.get(str(r["Faculty"]).strip(), 0) + hrs[i]
+        for idxs in groups.values():
+            need = goal - sum(hrs[i] for i in idxs)
+            pool = [i for i in idxs if str(df.at[i, "Type"]).strip() != "Lab"] or idxs
+            mine = set()
+            while need > 0:
+                fresh = [i for i in pool if i not in mine and i not in skip] or [i for i in pool if i not in mine] or pool
+                i = min(fresh, key=lambda x: (fac_load[str(df.at[x, "Faculty"]).strip()], x))
+                add = min(2, need)
+                hrs[i] += add
+                fac_load[str(df.at[i, "Faculty"]).strip()] += add
+                mine.add(i)
+                got.add(i)
+                need -= add
+        return hrs, got
+
+    if not topup:
+        return list(w1 if week == 1 else w2)
+    h1, got1 = add_extras(w1, set())
+    if week == 1:
+        return h1
+    h2, _ = add_extras(w2, got1)
+    return h2
 
 def plan_day_quota(total, offset=0):
     """Spread one division's weekly lectures over the days so a teaching day never has 1-3 lectures.
@@ -213,7 +253,7 @@ def new_violations(lessons, changes, active_slots, cfg=None):
             return msg
     return ""
 
-def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week=1, rotate=True, seed=0):
+def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week=1, rotate=True, seed=0, topup=True):
     """Builds one week. Works slot by slot (Mon 1st lecture, Mon 2nd lecture ...), so a division's day is always
     filled from the top without gaps and gets the 4-5 lectures planned for it (never 1-3).
     week=2 builds the alternate week of the 2-week rotation. seed: different seed = different random tie-breaks."""
@@ -240,9 +280,9 @@ def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=No
     rng = random.Random(seed)
     n_days = len(DAYS)
 
-    # Lectures per week for this week number (2-week rotation of fractional hours, see split_week_hours)
-    alloc_df = alloc_df.copy()
-    alloc_df["_hrs"] = split_week_hours(alloc_df, rotate)[0 if week == 1 else 1]
+    # Lectures per week for this week number (2-week rotation + extra lectures for light divisions, see weekly_plan)
+    alloc_df = alloc_df.copy().reset_index(drop=True)
+    alloc_df["_hrs"] = weekly_plan(alloc_df, rotate, topup, week)
 
     # Day plan: every division gets 4-5 lectures on each teaching day (never 1-3).
     # Even seeds: all divisions of a semester teach on the same days. Odd seeds: each division gets its own
@@ -414,12 +454,12 @@ def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=No
     return tt_df, unplaced
 
 
-def generate_best(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week=1, rotate=True, tries=60):
+def generate_best(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week=1, rotate=True, tries=60, topup=True):
     """Runs generate_timetable several times (different random tie-breaks) and keeps the best result:
     fewest unplaced lectures first, then fewest days with 1-3 lectures, free slots and theory-only/practical-only days."""
     best = None
     for seed in range(tries):
-        tt, info = generate_timetable(alloc_df, rooms_df, active_slots, faculty_df, cfg, week, rotate, seed)
+        tt, info = generate_timetable(alloc_df, rooms_df, active_slots, faculty_df, cfg, week, rotate, seed, topup)
         if isinstance(info, str):
             return tt, info
         bad = find_violations(tt.to_dict("records"), active_slots, cfg, check_min=True)
@@ -714,15 +754,20 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
 
     rotate = st.checkbox("2-week rotation for fractional hours (e.g. 2.5 lectures/week = 3 one week, 2 the next)",
                          value=True, key="rotate_weeks")
+    topup = st.checkbox("Every division teaches all 6 days with 4+ lectures (light divisions get extra lectures, "
+                        "different subjects each week)", value=True, key="topup_days")
+   
     if st.button(":material/bolt: Auto-Generate Master Timetable", type="primary"):
-        new_tt, info = generate_best(alloc_df, rooms_df, active_slots, faculty_df, cfg, week=1, rotate=rotate)
+        new_tt, info = generate_best(alloc_df, rooms_df, active_slots, faculty_df, cfg, week=1, rotate=rotate, topup=topup)
         if isinstance(info, str):
             st.error(info)
         else:
             save_table("timetable", new_tt, "GENERATE_TT", f"Generated {len(new_tt)} slots | Shift: {shift_choice} | {mode_label}")
-            w1, w2 = split_week_hours(alloc_df, rotate)
+            # w1, w2 = weekly_plan(alloc_df, rotate, topup, 1), weekly_plan(alloc_df, rotate, topup, 2)
+            # w1, w2 = split_week_hours(alloc_df, rotate)
+            w1, w2 = weekly_plan(alloc_df, rotate, topup, 1), weekly_plan(alloc_df, rotate, topup, 2)
             if w1 != w2:      # some subjects alternate -> build week 2 as well
-                tt2, info2 = generate_best(alloc_df, rooms_df, active_slots, faculty_df, cfg, week=2, rotate=rotate)
+                tt2, info2 = generate_best(alloc_df, rooms_df, active_slots, faculty_df, cfg, week=2, rotate=rotate, topup=topup)
                 save_table("timetable_w2", tt2, "GENERATE_TT_W2", f"Generated week 2: {len(tt2)} slots")
                 info = list(info) + [f"(Week 2) {m}" for m in info2]
             else:
@@ -760,6 +805,24 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
         from grid import render_grid  # imported here because grid.py imports this file
         render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_label,
                     sel_sems, sel_divs, sel_days, sel_facs)
+
+        # Week 2 of the 2-week rotation (read-only view)
+        tt_w2 = load_table("timetable_w2")
+        w1_h = weekly_plan(alloc_df, st.session_state.get("rotate_weeks", True), st.session_state.get("topup_days", True), 1)
+        w2_h = weekly_plan(alloc_df, st.session_state.get("rotate_weeks", True), st.session_state.get("topup_days", True), 2)
+        if not tt_w2.empty and not alloc_df.empty:
+            with st.expander("🔁 Week 2 timetable (alternate week) + rotation plan", expanded=False):
+                plan = alloc_df[["Semester", "Division", "Subject", "Faculty"]].copy()
+                plan.insert(4, "Normal/week", alloc_df["Weekly_Hours"].values)
+                plan["Week 1"], plan["Week 2"] = w1_h, w2_h
+                plan = plan[(plan["Week 1"] != plan["Week 2"]) | (plan["Week 1"] != plan["Normal/week"])]
+                st.caption("Subjects whose lectures differ from the normal weekly hours: extra lectures take turns between weeks.")
+                st.dataframe(plan, width="stretch", hide_index=True)
+                for sem in sorted(tt_w2["Semester"].unique()):
+                    if sem in sel_sems:
+                        st.markdown(f"**{sem} - Week 2**")
+                        st.html(build_semester_html(tt_w2[tt_w2["Semester"] == sem], display_slots,
+                                                    break_label, sel_days, faculty_df))
 
         # ----------------------------
         # FULL CRUD SECTION (Auto-syncs SQLite, Logs, Load Tracker & Grid)
