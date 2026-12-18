@@ -42,7 +42,7 @@ def init_db():
         pd.DataFrame(columns=["Room", "Type"]).to_sql("rooms", conn, if_exists="replace", index=False)
         add_log("INIT", "Initialized empty rooms table.", conn)
     if "faculty" not in existing:
-        pd.DataFrame(columns=["Faculty", "Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot"]).to_sql("faculty", conn, if_exists="replace", index=False)
+        pd.DataFrame(columns=["Faculty", "Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot", "Fixed_Room"]).to_sql("faculty", conn, if_exists="replace", index=False)
         add_log("INIT", "Initialized empty faculty table.", conn)
     if "timetable" not in existing:
         pd.DataFrame(columns=[

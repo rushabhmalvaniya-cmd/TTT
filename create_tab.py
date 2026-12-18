@@ -4,11 +4,11 @@ import re
 import pandas as pd
 import streamlit as st
 
-from db import save_table, set_setting
+from db import load_table, save_table, set_setting
 from loadmath import get_weeks, weekly_hours
 from timeshift import to_minutes
 
-FAC_COLS = ["Faculty", "Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot"]
+FAC_COLS = ["Faculty", "Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot", "Fixed_Room"]
 ALLOC_COLS = ["Semester", "Division", "Subject", "Type", "Faculty", "Weekly_Hours", "Semester_Load"]
 DIVISIONS = {"Sem-2": ["A", "B"], "Sem-4": ["A", "B", "C", "D"], "Sem-6": ["A", "B", "C", "D", "E"]}
 PASTEL = ["#FFE4E1", "#E0F7FA", "#E8F5E9", "#FFF9C4", "#F3E5F5", "#E3F2FD", "#FFECB3", "#FCE4EC",
@@ -18,13 +18,17 @@ PASTEL = ["#FFE4E1", "#E0F7FA", "#E8F5E9", "#FFF9C4", "#F3E5F5", "#E3F2FD", "#FF
 def faculty_frame(df):
     """Faculty table with every expected column present (older databases lack Full_Name)."""
     df = df.copy()
-    for col, default in (("Full_Name", ""), ("Max_Weekly_Hours", 16), ("Color", ""), ("Start_Slot", "")):
+    for col, default in (("Full_Name", ""), ("Max_Weekly_Hours", 16), ("Color", ""), ("Start_Slot", ""), ("Fixed_Room", "")):
         if col not in df.columns:
             df[col] = default
-    for col in ("Faculty", "Full_Name", "Color", "Start_Slot"):
+    for col in ("Faculty", "Full_Name", "Color", "Start_Slot", "Fixed_Room"):
         df[col] = df[col].fillna("").astype(str).str.strip()
     return df[FAC_COLS + [c for c in df.columns if c not in FAC_COLS]].reset_index(drop=True)
 
+
+def _room_names():
+    rooms = load_table("rooms")
+    return rooms["Room"].dropna().astype(str).str.strip().tolist() if "Room" in rooms.columns else []
 
 def _bad_time(text):
     return bool(text) and to_minutes(text) is None
@@ -69,6 +73,7 @@ def _faculty_crud(faculty_df, alloc_df):
             hours = c3.number_input("Max weekly hours", 1, 40, 16)
             color = c4.color_picker("Colour code", PASTEL[len(fac) % len(PASTEL)])
             arrive = c5.text_input("Arrival time (e.g. 8:45, blank = any time)")
+            fixed = st.multiselect("Fixed room(s): this faculty teaches only here (optional)", _room_names())
             if st.form_submit_button("Add faculty", type="primary"):
                 initials = initials.strip()
                 if not initials:
@@ -79,7 +84,7 @@ def _faculty_crud(faculty_df, alloc_df):
                     st.error("Arrival time should look like 8:45 or 10:00.")
                 else:
                     row = {"Faculty": initials, "Full_Name": name.strip(), "Max_Weekly_Hours": int(hours),
-                           "Color": color, "Start_Slot": arrive.strip()}
+                        "Color": color, "Start_Slot": arrive.strip(), "Fixed_Room": ", ".join(fixed)}
                     save_table("faculty", pd.concat([fac, pd.DataFrame([row])], ignore_index=True),
                                "ADD_FACULTY", f"Added {initials} ({name.strip()}) arrives {arrive.strip() or 'any time'}")
                     st.rerun()
@@ -103,12 +108,16 @@ def _faculty_crud(faculty_df, alloc_df):
         color = c3.color_picker("Colour code", row["Color"] if _valid_color(row["Color"]) else PASTEL[0],
                                 key=f"fe_col_{who}")
         arrive = c4.text_input("Arrival time (blank = any time)", row["Start_Slot"], key=f"fe_arr_{who}")
+        names = _room_names()
+        fixed = st.multiselect("Fixed room(s): this faculty teaches only here (optional)", names,
+                               default=[x.strip() for x in row["Fixed_Room"].split(",") if x.strip() in names],
+                               key=f"fe_fix_{who}")
         if st.button("Save changes", type="primary", key=f"fe_save_{who}"):
             if _bad_time(arrive.strip()):
                 st.error("Arrival time should look like 8:45 or 10:00.")
             else:
-                fac.loc[i, ["Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot"]] = [
-                    name.strip(), int(hours), color, arrive.strip()]
+                fac.loc[i, ["Full_Name", "Max_Weekly_Hours", "Color", "Start_Slot", "Fixed_Room"]] = [
+                    name.strip(), int(hours), color, arrive.strip(), ", ".join(fixed)]
                 save_table("faculty", fac, "UPDATE_FACULTY", f"Edited {who}: {name.strip()}, arrives {arrive.strip() or 'any time'}")
                 st.rerun()
     else:

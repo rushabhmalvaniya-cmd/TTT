@@ -3,7 +3,8 @@ import pandas as pd
 import streamlit as st
 from db import load_table, save_table
 from smartsuggestion import suggest_faculty
-from timeshift import can_teach, check_clash, get_fac_colors
+from timeshift import (can_teach, check_clash, get_fac_colors, get_fixed_rooms, new_violations,
+                       room_allowed, rooms_for)
 
 CSS = """
 .wrap { overflow: auto; max-height: 620px; border: 1px solid #e4e4e7; border-radius: 10px; background: #fff; }
@@ -197,7 +198,7 @@ def _index_by_slot(lessons):
     return by_slot
 
 
-def _plan_move(lessons, by_slot, rooms, starts, src, day, slot):
+def _plan_move(lessons, by_slot, rooms, starts, src, day, slot, active, fixed):
     """Returns ({row: (day, slot, room)}, "") if allowed, else ({}, reason)."""
     a = lessons[src]
     if (a["Day"], a["Slot"]) == (day, slot):
@@ -223,15 +224,19 @@ def _plan_move(lessons, by_slot, rooms, starts, src, day, slot):
                 return {}, f"{d} {s} already has {o['Type']} classes in {r['Semester']}"
         used = {o["Room"] for o in others}
         room = r["Room"]
-        if room in used:
-            room = next((x for x in rooms.get(r["Type"].lower(), []) if x not in used), None)
+        pool = rooms_for(fac, rooms.get(r["Type"].lower(), []), fixed)
+        if room in used or room not in pool or not room_allowed(r["Semester"], room):
+            room = next((x for x in pool if x not in used and room_allowed(r["Semester"], x)), None)
             if room is None:
                 return {}, f"No free {r['Type'].lower()} room on {d} at {s}"
         changes[i] = (d, s, room)
+    reason = new_violations(lessons, changes, active)
+    if reason:
+        return {}, reason
     return changes, ""
 
 
-def _drop(key, sem, rooms_df, faculty_df):
+def _drop(key, sem, rooms_df, faculty_df, active):
     move = st.session_state[key].move
     if not move:
         return
@@ -246,7 +251,7 @@ def _drop(key, sem, rooms_df, faculty_df):
     if src is None:
         return
     changes, reason = _plan_move(lessons, _index_by_slot(lessons), _room_lists(rooms_df),
-                                 _start_times(faculty_df), src, to_day, to_slot)
+                                 _start_times(faculty_df), src, to_day, to_slot, active, get_fixed_rooms(faculty_df))
     if reason:
         st.session_state["grid_msg"] = reason
         return
@@ -260,10 +265,13 @@ def _drop(key, sem, rooms_df, faculty_df):
     st.session_state["sel_cell"] = {"day": to_day, "slot": to_slot, "div": div, "sem": sem}
     st.session_state["grid_msg"] = details
 
-def _free_rooms(tt_df, rooms_df, day, slot, lesson_type):
+def _free_rooms(tt_df, rooms_df, day, slot, lesson_type, sem=None, fac=None, fixed=None):
     busy = set(tt_df[(tt_df["Day"] == day) & (tt_df["Slot"] == slot)]["Room"])
     same_type = rooms_df["Type"].astype(str).str.strip().str.lower() == lesson_type.lower()
-    return [r for r in rooms_df[same_type]["Room"].astype(str).str.strip() if r not in busy]
+    pool = rooms_df[same_type]["Room"].astype(str).str.strip().tolist()
+    if fac is not None:
+        pool = rooms_for(fac, pool, fixed or {})   # a faculty with a fixed room only gets that room
+    return [r for r in pool if r not in busy and (sem is None or room_allowed(sem, r))]
 
 
 def _start_times(faculty_df):
@@ -294,12 +302,21 @@ def _filled_panel(idx, tt_df, rooms_df, faculty_df, day, slot):
             key=f"fac_{day}_{slot}_{idx}",
         )
         if st.button("Assign faculty", key=f"fac_btn_{day}_{slot}_{idx}", type="primary"):
-            new_df = tt_df.copy()
-            new_df.loc[idx, "Faculty"] = pick
-            _save(new_df, "REPLACE_FACULTY", f"{day} {slot} | {row['Sem_Div']} {row['Subject']}: {row['Faculty']} -> {pick}")
+            # The new faculty brings their fixed room (if they have one)
+            ok_rooms = _free_rooms(others, rooms_df, day, slot, row["Type"], row["Semester"],
+                                   pick, get_fixed_rooms(faculty_df))
+            if not ok_rooms:
+                st.error(f"{pick}'s room is not free at this time.")
+            else:
+                new_df = tt_df.copy()
+                new_df.loc[idx, "Faculty"] = pick
+                if row["Room"] not in ok_rooms:
+                    new_df.loc[idx, "Room"] = ok_rooms[0]
+                _save(new_df, "REPLACE_FACULTY", f"{day} {slot} | {row['Sem_Div']} {row['Subject']}: {row['Faculty']} -> {pick}")
 
     st.markdown("**Change room**")
-    rooms = _free_rooms(tt_df, rooms_df, day, slot, row["Type"])
+    rooms = _free_rooms(tt_df, rooms_df, day, slot, row["Type"], row["Semester"],
+                        row["Faculty"], get_fixed_rooms(faculty_df))
     if not rooms:
         st.caption("No other room is free at this time.")
     else:
@@ -315,9 +332,10 @@ def _filled_panel(idx, tt_df, rooms_df, faculty_df, day, slot):
               f"{day} {slot} | {row['Sem_Div']} {row['Subject']} ({row['Faculty']})")
 
 
-def _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div):
+def _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div, active):
     sem_div = f"{sem}-{div}"
     starts = _start_times(faculty_df)
+    fixed = get_fixed_rooms(faculty_df)
     # Same rule as the generator: one semester has only Theory or only Lab in a slot
     here = tt_df[(tt_df["Semester"] == sem) & (tt_df["Day"] == day) & (tt_df["Slot"] == slot)]
     locked = here["Type"].iloc[0] if not here.empty else None
@@ -342,12 +360,13 @@ def _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div):
         if not can_teach(starts.get(fac, ""), slot):
             skipped.append(f"{subj} ({fac}): arrives at {starts.get(fac, '')}")
             continue
-        rooms = _free_rooms(tt_df, rooms_df, day, slot, kind)
+        rooms = _free_rooms(tt_df, rooms_df, day, slot, kind, sem, fac, fixed)
         if not rooms:
             skipped.append(f"{subj} ({fac}): no free {kind.lower()} room")
             continue
-        if check_clash(tt_df, day, slot, sem_div, fac, rooms[0]):
-            skipped.append(f"{subj} ({fac}): {fac} is busy at this time")
+        clashes = check_clash(tt_df, day, slot, sem_div, fac, rooms[0], active_slots=active)
+        if clashes:
+            skipped.append(f"{subj} ({fac}): " + " ".join(c.replace("**", "") for c in clashes))
             continue
         options.append((subj, fac, kind, left, rooms))
         
@@ -422,12 +441,14 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
     # For every lecture shown: which cells of its own division can take it
     lessons = tt_df.to_dict("index")
     by_slot, rooms, starts = _index_by_slot(lessons), _room_lists(rooms_df), _start_times(faculty_df)
+    fixed = get_fixed_rooms(faculty_df)
+    active = [s for s in display_slots if s != break_label]
     moves = {}
     for i, r in sem_df.iterrows():
         if r["Day"] not in days or r["Division"] not in divs:
             continue
         moves[f"{r['Day']}|{r['Slot']}|{r['Division']}"] = {
-            f"{d}|{s}|{r['Division']}": _plan_move(lessons, by_slot, rooms, starts, i, d, s)[1]
+            f"{d}|{s}|{r['Division']}": _plan_move(lessons, by_slot, rooms, starts, i, d, s, active, fixed)[1]
             for d in days for s in display_slots
             if s != break_label and (d, s) != (r["Day"], r["Slot"])
         }
@@ -446,7 +467,7 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
                 "selected": f"{sel['day']}|{sel['slot']}|{sel['div']}" if sel else None,
             },
             on_cell_change=lambda: _remember_click(key, sem),
-            on_move_change=lambda: _drop(key, sem, rooms_df, faculty_df),
+            on_move_change=lambda: _drop(key, sem, rooms_df, faculty_df, active),
         )
     with right:
         with st.container(border=True):
@@ -457,6 +478,6 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
             st.markdown(f"#### {day}\n{slot} · {sem} {div}")
             match = sem_df[(sem_df["Day"] == day) & (sem_df["Slot"] == slot) & (sem_df["Division"] == div)]
             if match.empty:
-                _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div)
+                _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div, active)
             else:
                 _filled_panel(match.index[0], tt_df, rooms_df, faculty_df, day, slot)
