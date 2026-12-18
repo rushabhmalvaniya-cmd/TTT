@@ -453,6 +453,87 @@ def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=No
 
     return tt_df, unplaced
 
+def compact_timetable(tt_df, rooms_df, active_slots, faculty_df=None, cfg=None, rounds=6):
+    """Packs every division's day from the top: lectures slide up into earlier free rows of the same day
+    (the division's own break row is skipped) whenever the faculty, a room and the theory/lab rule allow it.
+    Only moves lectures (nothing added or removed), and a day is kept only if it did not get worse."""
+    cfg = get_break_cfg(cfg)
+    if tt_df is None or tt_df.empty:
+        return tt_df
+    rows = tt_df.reset_index(drop=True).to_dict("records")
+    fac_start = {}
+    if faculty_df is not None and not faculty_df.empty and "Start_Slot" in faculty_df.columns:
+        for _, r in faculty_df.iterrows():
+            fac_start[str(r["Faculty"]).strip()] = r["Start_Slot"]
+    fixed = get_fixed_rooms(faculty_df)
+    kind = rooms_df["Type"].astype(str).str.strip().str.lower()
+    pools = {k: rooms_df[kind == k]["Room"].astype(str).str.strip().tolist() for k in ("theory", "lab")}
+
+    def index():
+        bf, br, ty = {}, {}, {}
+        for r in rows:
+            bf.setdefault((r["Day"], r["Slot"]), []).append(r["Faculty"])
+            br.setdefault((r["Day"], r["Slot"]), []).append(r["Room"])
+            ty.setdefault((r["Semester"], r["Day"], r["Slot"]), []).append(r["Type"])
+        return bf, br, ty
+
+    def badness(idxs, pos, k):
+        ps = sorted(pos[rows[i]["Slot"]] for i in idxs)
+        return (ps[-1] - ps[0] + 1 - len(ps), int(split_broken(ps, k, cfg["min_before"])), ps[0])
+
+    for _ in range(rounds):
+        moved = False
+        groups = {}
+        for i, r in enumerate(rows):
+            groups.setdefault((r["Sem_Div"], r["Day"]), []).append(i)
+        for (sd, day), idxs in groups.items():
+            order = div_slots(active_slots, sd, cfg)
+            pos = {s: p for p, s in enumerate(order)}
+            if any(rows[i]["Slot"] not in pos for i in idxs):
+                continue
+            k = cfg["split"].get(sd)
+            start_state = [(rows[i]["Slot"], rows[i]["Room"]) for i in idxs]
+            start_bad = badness(idxs, pos, k)
+            changed = False
+            while True:
+                used = {pos[rows[i]["Slot"]]: i for i in idxs}
+                hole = next((p for p in range(len(order)) if p not in used and any(q > p for q in used)), None)
+                if hole is None:
+                    break
+                target = order[hole]
+                bf, br, ty = index()
+                done = False
+                for q in sorted(q for q in used if q > hole):          # slide the nearest lecture up first
+                    r = rows[used[q]]
+                    if r["Faculty"] in bf.get((day, target), []) or not can_teach(fac_start.get(r["Faculty"], ""), target):
+                        continue
+                    if any(t != r["Type"] for t in ty.get((r["Semester"], day, target), [])):
+                        continue
+                    taken = set(br.get((day, target), []))
+                    pool = rooms_for(r["Faculty"], pools.get(str(r["Type"]).strip().lower(), []), fixed)
+                    room = r["Room"] if (r["Room"] not in taken and r["Room"] in pool and room_allowed(r["Semester"], r["Room"])) \
+                        else next((x for x in pool if x not in taken and room_allowed(r["Semester"], x)), None)
+                    if room is None:
+                        continue
+                    r["Slot"], r["Room"] = target, room
+                    done = changed = True
+                    break
+                if not done:
+                    break
+            if changed and badness(idxs, pos, k) > start_bad:      # got worse: undo this day
+                for i, (sl, rm) in zip(idxs, start_state):
+                    rows[i]["Slot"], rows[i]["Room"] = sl, rm
+            elif changed:
+                moved = True
+        if not moved:
+            break
+
+    out = pd.DataFrame(rows)
+    day_order = {d: i for i, d in enumerate(DAYS)}
+    slot_order = {s: i for i, s in enumerate(active_slots)}
+    out["_d"] = out["Day"].map(day_order)
+    out["_s"] = out["Slot"].map(slot_order)
+    return out.sort_values(by=["_d", "_s", "Sem_Div"]).drop(columns=["_d", "_s"]).reset_index(drop=True)
 
 def generate_best(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week=1, rotate=True, tries=60, topup=True):
     """Runs generate_timetable several times (different random tie-breaks) and keeps the best result:
@@ -462,6 +543,7 @@ def generate_best(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, w
         tt, info = generate_timetable(alloc_df, rooms_df, active_slots, faculty_df, cfg, week, rotate, seed, topup)
         if isinstance(info, str):
             return tt, info
+        tt = compact_timetable(tt, rooms_df, active_slots, faculty_df, cfg)
         bad = find_violations(tt.to_dict("records"), active_slots, cfg, check_min=True)
         cost = len(info) * 1000 + sum({"divmin": 10, "gap": 5, "split": 5}.get(k[0], 2) for k in bad)
         if best is None or cost < best[0]:
