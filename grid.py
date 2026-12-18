@@ -3,8 +3,8 @@ import pandas as pd
 import streamlit as st
 from db import load_table, save_table
 from smartsuggestion import suggest_faculty
-from timeshift import (can_teach, check_clash, get_fac_colors, get_fixed_rooms, new_violations,
-                       room_allowed, rooms_for)
+from timeshift import (can_teach, check_clash, get_break_cfg, get_fac_colors, get_fixed_rooms,
+                       new_violations, room_allowed, rooms_for)
 
 CSS = """
 .wrap { overflow: auto; max-height: 620px; border: 1px solid #e4e4e7; border-radius: 10px; background: #fff; }
@@ -41,7 +41,7 @@ export default function ({ data, parentElement, setTriggerValue }) {
         root.className = "wrap";
         parentElement.appendChild(root);
     }
-  const { days, divs, rows, cells, selected, moves } = data;
+const { days, divs, rows, cells, selected, moves, brk, brkDays } = data;
     const help = "Drag a lecture to move or swap it. Green is allowed, red is not.";
     const nodes = {};
     let source = null;
@@ -82,6 +82,13 @@ export default function ({ data, parentElement, setTriggerValue }) {
             days.forEach((day) => divs.forEach((div, i) => {
                 const id = `${day}|${slot}|${div}`;
                 const cell = cells[id];
+         if (!cell && brk[div] === slot && brkDays.includes(day + "|" + div)) {
+                    const b = el("td", "BREAK", "brk " + edge(i));
+                    b.style.fontSize = "10px";
+                    b.style.letterSpacing = "1px";
+                    tr.appendChild(b);
+                    return;
+                }
                 const td = el("td", undefined, edge(i));
                                 const btn = el("div", undefined, "cell");
                 nodes[id] = btn;
@@ -203,6 +210,8 @@ def _plan_move(lessons, by_slot, rooms, starts, src, day, slot, active, fixed):
     a = lessons[src]
     if (a["Day"], a["Slot"]) == (day, slot):
         return {}, "It is already here"
+    if slot == get_break_cfg()["blocked"].get(a["Sem_Div"]):
+        return {}, "That is this division's break time"
     dest = next((i for i in by_slot.get((day, slot), [])
                  if lessons[i]["Semester"] == a["Semester"] and lessons[i]["Division"] == a["Division"]), None)
     moving = [(src, day, slot)]
@@ -428,6 +437,12 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
                     and sel["slot"] in display_slots):
         sel = None
 
+    blocked = get_break_cfg()["blocked"]
+    brk = {d: blocked[f"{sem}-{d}"] for d in divs if f"{sem}-{d}" in blocked}   # division -> its break row
+    slot_pos = {s: i for i, s in enumerate(display_slots)}
+    brk_days = sorted({f"{r['Day']}|{r['Division']}" for _, r in sem_df.iterrows()
+                       if brk.get(r["Division"]) and slot_pos.get(r["Slot"], -1) > slot_pos.get(brk[r["Division"]], 99)})
+
     colors = get_fac_colors(faculty_df)
     cells = {
         f"{r['Day']}|{r['Slot']}|{r['Division']}": {
@@ -450,7 +465,7 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
         moves[f"{r['Day']}|{r['Slot']}|{r['Division']}"] = {
             f"{d}|{s}|{r['Division']}": _plan_move(lessons, by_slot, rooms, starts, i, d, s, active, fixed)[1]
             for d in days for s in display_slots
-            if s != break_label and (d, s) != (r["Day"], r["Slot"])
+            if s != break_label and s != brk.get(r["Division"]) and (d, s) != (r["Day"], r["Slot"])
         }
 
     left, right = st.columns([4, 1.3])
@@ -463,6 +478,8 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
                 "divs": divs,
                 "rows": [{"slot": s, "isBreak": s == break_label} for s in display_slots],
                 "cells": cells,
+                "brk": brk,
+                "brkDays": brk_days,
                 "moves": moves,
                 "selected": f"{sel['day']}|{sel['slot']}|{sel['div']}" if sel else None,
             },

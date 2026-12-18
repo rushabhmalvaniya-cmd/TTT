@@ -11,26 +11,31 @@ from openpyxl.utils import get_column_letter
 from db import DAYS, save_table
 
 
-def build_time_slots(start_hhmm, num_slots, slot_mins, has_break, break_after, break_mins):
+def build_time_slots(start_hhmm, num_slots, slot_mins, break_mode, break_after, break_mins):
+    """break_mode: "none" | "common" | "differ"
+    none   -> num_slots rows, no break
+    common -> num_slots rows + ONE break row (break_mins long) after `break_after` lectures, same for all divisions
+    differ -> num_slots + 1 equal rows; every division blanks out one of them as its own break
+    """
     cur_dt = datetime.strptime(start_hhmm, "%H:%M")
     active_slots, display_slots = [], []
     break_label = None
+    rows = num_slots + 1 if break_mode == "differ" else num_slots
 
-    for i in range(1, num_slots + 1):
+    for i in range(1, rows + 1):
         end_dt = cur_dt + timedelta(minutes=slot_mins)
         label = f"{cur_dt.strftime('%I:%M')}-{end_dt.strftime('%I:%M')}"
         active_slots.append(label)
         display_slots.append(label)
         cur_dt = end_dt
 
-        if has_break and i == break_after and i < num_slots:
-            b_end = cur_dt + timedelta(minutes=break_mins)
-            break_label = f"{cur_dt.strftime('%I:%M')}-{b_end.strftime('%I:%M')} (BREAK)"
+        if break_mode == "common" and i == break_after and i < num_slots:
+            brk_end = cur_dt + timedelta(minutes=break_mins)
+            break_label = f"{cur_dt.strftime('%I:%M')}-{brk_end.strftime('%I:%M')} (Break)"
             display_slots.append(break_label)
-            cur_dt = b_end
+            cur_dt = brk_end
 
     return active_slots, display_slots, break_label
-
 
 def to_minutes(text):
     """'8:45' or '08:45-09:45' -> minutes of the day. Hours 1-6 are treated as PM."""
@@ -47,6 +52,37 @@ def can_teach(start_time, slot):
     """True if the slot begins at or after the faculty's start time (blank = any time)."""
     arrives = to_minutes(start_time)
     return arrives is None or to_minutes(slot) >= arrives
+
+
+# ---- Break settings ----
+# cfg = {"blocked": {Sem_Div: slot label that is that division's break row   (only in "differ" mode)},
+#        "split":   {Sem_Div: number of lectures before its break},
+#        "min_before": min lectures before the break on a day that also has lectures after it}
+EMPTY_CFG = {"blocked": {}, "split": {}, "min_before": 2}
+
+
+def get_break_cfg(cfg=None):
+    if cfg is not None:
+        return cfg
+    try:
+        return st.session_state.get("brk_cfg") or EMPTY_CFG
+    except Exception:
+        return EMPTY_CFG
+
+
+def div_slots(active_slots, sem_div, cfg=None):
+    """Time rows this division can actually use (its own break row removed)."""
+    gone = get_break_cfg(cfg)["blocked"].get(sem_div)
+    return [s for s in active_slots if s != gone]
+
+
+def split_broken(positions, k, min_before):
+    """True if a day has lectures after the break but only 1..min_before-1 before it
+    (students would come for one lecture, then break, then more)."""
+    if k is None:
+        return False
+    before = sum(1 for p in positions if p < k)
+    return len(positions) > before and 0 < before < min_before
 
 
 # ---- Timetable rules (change the numbers here) ----
@@ -81,9 +117,9 @@ def room_pool(rooms_df, stype):
     same = rooms_df["Type"].astype(str).str.strip().str.lower() == str(stype).strip().lower()
     return rooms_df[same]["Room"].astype(str).str.strip().tolist()
 
-def find_violations(rows, active_slots):
+def find_violations(rows, active_slots, cfg=None):
     """rows: list of lesson dicts. Returns {key: message} for every broken rule."""
-    order = {s: i for i, s in enumerate(active_slots)}
+    cfg = get_break_cfg(cfg)
     by_div, by_fac, out = {}, {}, {}
     for r in rows:
         if not room_allowed(r["Semester"], r["Room"]):
@@ -96,16 +132,19 @@ def find_violations(rows, active_slots):
         types = {r["Type"] for r in lst}
         if len(lst) >= 2 and len(types) == 1:
             out[("tp", day, sd)] = f"{sd} would have only {'practical' if 'Lab' in types else 'theory'} on {day}"
+        order = {s: i for i, s in enumerate(div_slots(active_slots, sd, cfg))}
         idx = sorted(order[r["Slot"]] for r in lst if r["Slot"] in order)
         if idx and idx[-1] - idx[0] + 1 != len(idx):
             out[("gap", day, sd)] = f"{sd} would get a free slot between lectures on {day}"
+        if split_broken(idx, cfg["split"].get(sd), cfg["min_before"]):
+            out[("split", day, sd)] = f"{sd} would have too few lectures before the break on {day}"
     for (day, fac), lst in by_fac.items():
         if len(lst) > MAX_FAC_PER_DAY:
             out[("facmax", day, fac)] = f"{fac} would have {len(lst)} lectures on {day} (max {MAX_FAC_PER_DAY})"
     return out
 
 
-def new_violations(lessons, changes, active_slots):
+def new_violations(lessons, changes, active_slots, cfg=None):
     """lessons: {idx: row dict}; changes: {idx: (day, slot, room)}.
     Returns the first rule this move newly breaks, or ''. Rules already broken before are ignored."""
     after = {i: ({**r, "Day": changes[i][0], "Slot": changes[i][1], "Room": changes[i][2]}
@@ -116,13 +155,14 @@ def new_violations(lessons, changes, active_slots):
             dd.add((r["Sem_Div"], r["Day"]))
             fd.add((r["Faculty"], r["Day"]))
     pick = lambda rows: [r for r in rows if (r["Sem_Div"], r["Day"]) in dd or (r["Faculty"], r["Day"]) in fd]
-    before = find_violations(pick(lessons.values()), active_slots)
-    for key, msg in find_violations(pick(after.values()), active_slots).items():
+    before = find_violations(pick(lessons.values()), active_slots, cfg)
+    for key, msg in find_violations(pick(after.values()), active_slots, cfg).items():
         if key not in before:
             return msg
     return ""
 
-def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None):
+def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None):
+    cfg = get_break_cfg(cfg)
     if alloc_df.empty:
         return None, "No allocations found. Upload your Excel sheet or add rows in Dashboard first."
     if rooms_df.empty:
@@ -170,6 +210,8 @@ def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None):
             unplaced.append(f"{sem_div} | {subj} ({fac}): no allowed {stype} room for {sem}")
             continue
 
+        slots_here = div_slots(active_slots, sem_div, cfg)   # this division's rows (its break row removed)
+        split_k = cfg["split"].get(sem_div)
         placed = 0
         while placed < hrs:
             best = None
@@ -179,11 +221,13 @@ def generate_timetable(alloc_df, rooms_df, active_slots, faculty_df=None):
                     used = div_day.get((sem_div, d), [])
                     if len(used) >= MAX_DIV_PER_DAY or fac_day.get((fac, d), 0) >= MAX_FAC_PER_DAY:
                         continue
-                    for si, s in enumerate(active_slots):
+                    for si, s in enumerate(slots_here):
                         if not can_teach(fac_start.get(fac, ""), s):
                             continue
                         if strict and used and not (min(used) - 1 <= si <= max(used) + 1):
                             continue  # would leave a free slot between this division's lectures
+                        if split_broken(used + [si], split_k, cfg["min_before"]):
+                            continue  # never: 1 lecture, break, more lectures (no fallback)
                         key, sem_key = (d, s), (sem, d, s)
                         locked = sem_slot_type.get(sem_key)
                         if locked is not None and locked != stype:
@@ -276,10 +320,18 @@ def check_clash(tt_df, day, slot, sem_div, fac, room, ignore_idx=None, active_sl
         clashes.append(f"**{sem_div}** already has {MAX_DIV_PER_DAY} lectures on {day}.")
     if len(df_chk[(df_chk["Day"] == day) & (df_chk["Faculty"] == fac)]) >= MAX_FAC_PER_DAY:
         clashes.append(f"Faculty **{fac}** already has {MAX_FAC_PER_DAY} lectures on {day}.")
-    if active_slots and slot in active_slots and not div_day.empty:
-        used = sorted(active_slots.index(s) for s in div_day["Slot"] if s in active_slots)
-        if used and not (used[0] - 1 <= active_slots.index(slot) <= used[-1] + 1):
-            clashes.append(f"This would leave a free slot between **{sem_div}** lectures on {day}.")
+    if active_slots and slot in active_slots:
+        cfg = get_break_cfg()
+        if slot == cfg["blocked"].get(sem_div):
+            clashes.append(f"{slot} is the break time of **{sem_div}**.")
+        elif not div_day.empty:
+            mine = div_slots(active_slots, sem_div, cfg)
+            used = sorted(mine.index(s) for s in div_day["Slot"] if s in mine)
+            pos = mine.index(slot)
+            if used and not (used[0] - 1 <= pos <= used[-1] + 1):
+                clashes.append(f"This would leave a free slot between **{sem_div}** lectures on {day}.")
+            if split_broken(sorted(used + [pos]), cfg["split"].get(sem_div), cfg["min_before"]):
+                clashes.append(f"**{sem_div}** would have too few lectures before the break on {day}.")
     return clashes
 
 
@@ -395,6 +447,7 @@ def build_excel(tt_df, display_slots, break_label, selected_days, faculty_df=Non
         if not selected_days:
             break
         slot_map = get_slot_map(sem_df)
+        blocked = get_break_cfg()["blocked"]
         ws = wb.create_sheet(re.sub(r"[\\/*?:\[\]]", "-", str(sem))[:31])
         last_col = 1 + len(divs) * len(selected_days)
 
@@ -429,6 +482,8 @@ def build_excel(tt_df, display_slots, break_label, selected_days, faculty_df=Non
                         cell = ws.cell(row, col, f"{subj}\n{fac}\n{rm}")
                         if fac in fac_colors:
                             cell.fill = fill(fac_colors[fac])
+                    elif blocked.get(f"{sem}-{d}") == s:
+                        ws.cell(row, col, "BREAK").fill = fill("#FEF3C7")
                     col += 1
 
         for cells in ws.iter_rows(min_row=1, max_row=3 + len(display_slots), max_col=last_col):
@@ -455,7 +510,7 @@ def build_excel(tt_df, display_slots, break_label, selected_days, faculty_df=Non
 def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
     st.subheader("Shift Settings & Auto-Generate Master Timetable")
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2, c3 = st.columns(3)
     with c1:
         shift_choice = st.selectbox("Select Shift", ["Morning (08:00)", "General (09:00)", "Afternoon (12:00)", "Custom"])
         default_start = {"Morning (08:00)": "08:00", "General (09:00)": "09:00", "Afternoon (12:00)": "12:00", "Custom": "09:30"}[shift_choice]
@@ -464,44 +519,72 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
         num_slots = st.number_input("Lectures/Day", min_value=2, max_value=10, value=6)
         slot_mins = st.number_input("Slot Duration (mins)", min_value=30, max_value=120, value=60, step=15)
     with c3:
-        break_mode = st.radio("Break Mode", ["With Break", "Without Break"])
-        has_break = break_mode == "With Break"
-    with c4:
-        break_after = st.number_input("Default Break After Slot # (Min 2)", min_value=2, max_value=8, value=2, disabled=not has_break)
-        break_mins = st.number_input("Break Duration (mins)", min_value=10, max_value=60, value=30, step=5, disabled=not has_break)
+        mode_label = st.radio("Break Mode", ["No Break", "Common Break", "Different Break per Division"])
+        break_mode = {"No Break": "none", "Common Break": "common", "Different Break per Division": "differ"}[mode_label]
 
-    active_slots, display_slots, break_label = build_time_slots(start_time, int(num_slots), int(slot_mins), has_break, int(break_after), int(break_mins))
-    st.caption(f"Generated Time Slots: `{' | '.join(display_slots)}`")
+    n = int(num_slots)
+    has_break = break_mode != "none"
+    d1, d2, d3, d4 = st.columns(4)
+    with d1:
+        min_before = st.number_input("Min lectures BEFORE break", min_value=1, max_value=max(1, n - 1),
+                                     value=min(2, max(1, n - 1)), disabled=not has_break)
+    with d2:
+        min_after = st.number_input("Min lectures AFTER break", min_value=1, max_value=max(1, n - 1),
+                                    value=min(2, max(1, n - 1)), disabled=not has_break)
+    lo, hi = int(min_before), max(int(min_before), n - int(min_after))
+    with d3:
+        break_after = st.number_input("Common break after lecture #", min_value=lo, max_value=hi, value=lo,
+                                      disabled=break_mode != "common")
+    with d4:
+        break_mins = st.number_input("Common break duration (mins)", min_value=10, max_value=60, value=30, step=5,
+                                     disabled=break_mode != "common")
 
-# Per-division / semester break override
-    div_break_map = {}
-    if has_break and not alloc_df.empty:
-        with st.expander("☕ Per-Division / Semester Break Settings (Stagger breaks so students don't run away)", expanded=False):
-            st.caption("Choose which lecture slot each Semester-Division takes its break after (minimum 2 lectures before break).")
-            pairs = alloc_df[["Semester", "Division"]].drop_duplicates().sort_values(by=["Semester", "Division"])
+    active_slots, display_slots, break_label = build_time_slots(
+        start_time, n, int(slot_mins), break_mode, int(break_after), int(break_mins))
+    st.caption(f"Generated Time Slots: `{' | '.join(display_slots)}`"
+               + ("  (each division blanks out one of these rows as its own break)" if break_mode == "differ" else ""))
+
+    # Break settings handed to the generator, the grid and the rule checks
+    pair_list = []
+    if not alloc_df.empty:
+        pairs = alloc_df[["Semester", "Division"]].drop_duplicates().sort_values(by=["Semester", "Division"])
+        pair_list = [(str(s).strip(), str(d).strip()) for s, d in pairs.itertuples(index=False, name=None)]
+    sem_divs = [f"{s}-{d}" for s, d in pair_list]
+    cfg = {"blocked": {}, "split": {}, "min_before": int(min_before)}
+    if break_mode == "common":
+        cfg["split"] = {sd: int(break_after) for sd in sem_divs}
+    elif break_mode == "differ":
+        allowed = list(range(int(min_before), n - int(min_after) + 1))
+        if not allowed:
+            st.error("Lectures/Day is too small for the min before/after rules. Raise Lectures/Day or lower the minimums.")
+            allowed = [max(1, n // 2)]
+        elif len(allowed) == 1:
+            st.info(f"Only one break position fits ({allowed[0]} lectures, break, {n - allowed[0]} lectures), so every "
+                    "division gets the same one. Raise Lectures/Day or lower 'Min lectures AFTER break' to stagger them.")
+        with st.expander("☕ Break position per Division (auto-staggered, change if you want)", expanded=False):
+            st.caption("The break takes one full slot of that division. Different divisions break at different times "
+                       "so rooms, labs and faculty are used better.")
             cols_per_row = 4
-            pair_list = list(pairs.itertuples(index=False, name=None))
-            for i in range(0, len(pair_list), cols_per_row):
+            for i in range(0, len(sem_divs), cols_per_row):
                 row_cols = st.columns(cols_per_row)
-                for j, (sem, div) in enumerate(pair_list[i:i + cols_per_row]):
-                    sd_key = f"{sem}-{div}"
+                for j, sd in enumerate(sem_divs[i:i + cols_per_row]):
                     with row_cols[j]:
-                        div_break_map[sd_key] = st.number_input(
-                            f"{sd_key} break after #",
-                            min_value=2,
-                            max_value=int(num_slots) - 1 if int(num_slots) > 2 else 2,
-                            value=max(2, min(int(break_after), int(num_slots) - 1)),
-                            key=f"brk_{sd_key}",
-                        )
+                        k = st.number_input(f"{sd} break after lecture #", min_value=allowed[0], max_value=allowed[-1],
+                                            value=allowed[(i + j) % len(allowed)],
+                                            key=f"brk_{n}_{int(min_before)}_{int(min_after)}_{sd}")
+                        cfg["split"][sd] = int(k)
+                        cfg["blocked"][sd] = active_slots[int(k)]
+    st.session_state["brk_cfg"] = cfg
+
     for kind, text in st.session_state.pop("gen_notes", []):
         getattr(st, kind)(text)
 
     if st.button(":material/bolt: Auto-Generate Master Timetable", type="primary"):
-        new_tt, info = generate_timetable(alloc_df, rooms_df, active_slots, faculty_df)
+        new_tt, info = generate_timetable(alloc_df, rooms_df, active_slots, faculty_df, cfg)
         if isinstance(info, str):
             st.error(info)
         else:
-            save_table("timetable", new_tt, "GENERATE_TT", f"Generated {len(new_tt)} slots | Shift: {shift_choice} | {break_mode}")
+            save_table("timetable", new_tt, "GENERATE_TT", f"Generated {len(new_tt)} slots | Shift: {shift_choice} | {mode_label}")
             notes = []
             if info:
                 notes.append(("warning", "Some hours could not be placed (add them by hand in the grid):\n- " + "\n- ".join(info)))
