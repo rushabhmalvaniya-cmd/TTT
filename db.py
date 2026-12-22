@@ -1,6 +1,7 @@
 import sqlite3
 from datetime import datetime
 import pandas as pd
+import json
 
 DB_PATH = "timetable.db"
 DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"]
@@ -84,3 +85,46 @@ def set_setting(key, value):
     conn.commit()
     add_log("SETTING", f"{key} = {value}", conn)
     conn.close()
+
+# ---- Snapshots: an untouched copy of every auto-generated timetable ----
+def _snapshot_table(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS snapshots "
+                 "(id INTEGER PRIMARY KEY AUTOINCREMENT, created TEXT, note TEXT, week1 TEXT, week2 TEXT)")
+
+
+def save_snapshot(week1, week2, note):
+    conn = get_conn()
+    _snapshot_table(conn)
+    cur = conn.execute("INSERT INTO snapshots (created, note, week1, week2) VALUES (?, ?, ?, ?)",
+                       (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), note,
+                        week1.to_json(orient="split", index=False), week2.to_json(orient="split", index=False)))
+    conn.commit()
+    add_log("SNAPSHOT", f"Saved version {cur.lastrowid}: {note}", conn)
+    conn.close()
+
+
+def list_snapshots():
+    conn = get_conn()
+    _snapshot_table(conn)
+    rows = conn.execute("SELECT id, created, note FROM snapshots ORDER BY id DESC").fetchall()
+    conn.close()
+    return rows
+
+
+def load_snapshot(snap_id):
+    """Returns (week1, week2) DataFrames of one version."""
+    conn = get_conn()
+    row = conn.execute("SELECT week1, week2 FROM snapshots WHERE id = ?", (snap_id,)).fetchone()
+    conn.close()
+
+    def frame(text):
+        data = json.loads(text)
+        return pd.DataFrame(data["data"], columns=data["columns"])
+
+    return frame(row[0]), frame(row[1])
+
+
+def restore_snapshot(snap_id):
+    week1, week2 = load_snapshot(snap_id)
+    save_table("timetable", week1, "ROLLBACK", f"Restored version {snap_id} ({len(week1)} slots)")
+    save_table("timetable_w2", week2)

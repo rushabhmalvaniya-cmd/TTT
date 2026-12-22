@@ -9,7 +9,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 import math
-from db import DAYS, save_table, load_table
+from db import DAYS, save_table, load_table, save_snapshot
 from loadmath import get_weeks, weekly_hours
 
 
@@ -903,6 +903,8 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
                 info = list(info) + [f"(Week 2) {m}" for m in info2]
             else:
                 save_table("timetable_w2", new_tt.iloc[0:0], None, None)
+            save_snapshot(new_tt, load_table("timetable_w2"),
+                          f"{len(new_tt)} slots | Start: {start_time} | {mode_label}")
             notes = []
             if info:
                 notes.append(("warning", "Some hours could not be placed (add them by hand in the grid):\n- " + "\n- ".join(info)))
