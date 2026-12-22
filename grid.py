@@ -3,7 +3,7 @@ import pandas as pd
 import streamlit as st
 from db import load_table, save_table
 from smartsuggestion import suggest_faculty
-from timeshift import (can_teach, check_clash, get_break_cfg, get_fac_colors, get_fixed_rooms,
+from timeshift import (MAX_FAC_EXTRA_PER_DAY, can_teach, check_clash, extra_rows, get_break_cfg, get_fac_colors, get_fixed_rooms,
                        new_violations, room_allowed, rooms_for)
 
 CSS = """
@@ -97,6 +97,12 @@ const { days, divs, rows, cells, selected, moves, brk, brkDays } = data;
                 btn.setAttribute("aria-label", `${day} ${slot} division ${div}`);
                 if (cell) {
                     btn.append(el("b", cell.subject), el("span", cell.faculty), el("span", cell.room));
+                    if (cell.extra) {
+                        const mark = el("span", "⬆ EXTRA");
+                        mark.style.color = "#dc2626";
+                        mark.style.fontWeight = "700";
+                        btn.appendChild(mark);
+                    }
                     td.style.background = cell.color;
                     if (cell.dim) btn.classList.add("dim");
                     btn.draggable = true;
@@ -374,6 +380,11 @@ def _empty_panel(tt_df, alloc_df, rooms_df, faculty_df, day, slot, sem, div, act
             skipped.append(f"{subj} ({fac}): no free {kind.lower()} room")
             continue
         clashes = check_clash(tt_df, day, slot, sem_div, fac, rooms[0], active_slots=active)
+        if left <= 0:
+            today = sum(1 for x in extra_rows(tt_df, alloc_df)
+                        if tt_df.at[x, "Faculty"] == fac and tt_df.at[x, "Day"] == day)
+            if today >= MAX_FAC_EXTRA_PER_DAY:
+                clashes.append(f"already has {MAX_FAC_EXTRA_PER_DAY} extra lectures on {day}.")
         if clashes:
             skipped.append(f"{subj} ({fac}): " + " ".join(c.replace("**", "") for c in clashes))
             continue
@@ -444,13 +455,15 @@ def render_grid(tt_df, alloc_df, rooms_df, faculty_df, display_slots, break_labe
                        if brk.get(r["Division"]) and slot_pos.get(r["Slot"], -1) > slot_pos.get(brk[r["Division"]], 99)})
 
     colors = get_fac_colors(faculty_df)
+    extras = extra_rows(tt_df, alloc_df)
     cells = {
         f"{r['Day']}|{r['Slot']}|{r['Division']}": {
             "subject": r["Subject"], "faculty": r["Faculty"], "room": r["Room"],
             "color": colors.get(r["Faculty"], "#ffffff"),
+            "extra": i in extras,
             "dim": bool(faculty_filter) and r["Faculty"] not in faculty_filter,
         }
-        for _, r in sem_df.iterrows()
+        for i, r in sem_df.iterrows()
     }
 
     # For every lecture shown: which cells of its own division can take it
