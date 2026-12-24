@@ -42,6 +42,28 @@ def solve_week(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week
         items.append(dict(sem=sem, div=div, sd=f"{sem}-{div}", subj=subj, fac=fac, type=kind,
                           hrs=int(hrs), base=int(row["Weekly_Hours"]), rooms=rooms))
 
+
+    # Every division needs its own faculty in the first period
+    first, match = active_slots[0], {}
+
+    def assign(sd, seen):
+        for it in items:
+            f = it["fac"]
+            if it["sd"] != sd or f in seen or not T.can_teach(start.get(f, ""), first):
+                continue
+            seen.add(f)
+            if f not in match or assign(match[f], seen):
+                match[f] = sd
+                return True
+        return False
+
+    missing = [sd for sd in sorted({it["sd"] for it in items}) if not assign(sd, set())]
+    if missing:
+        late = sorted({f"{it['fac']} ({start.get(it['fac'])})" for it in items
+                       if not T.can_teach(start.get(it["fac"], ""), first)})
+        return None, (f"No faculty free at {first} for: {', '.join(missing)}. "
+                      f"Faculty starting later: {', '.join(late) or 'none'}")
+    
     m = cp_model.CpModel()
     days = range(len(DAYS))
     order = {it["sd"]: T.div_slots(active_slots, it["sd"], cfg) for it in items}
@@ -78,7 +100,7 @@ def solve_week(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week
                 m.Add(b >= occ[p] - (occ[p - 1] if p else 0))
                 cost.append(30 * p * b)                         # start as early as possible
             m.Add(sum(begins) <= 1)                             # NO gap between lectures
-            m.Add(occ[0] == 1)                                  # every day starts at the first period
+            cost.append(500 * (1 - occ[0]))                                  # every day starts at the first period
             if k is not None and 0 < k < len(slots):
                 after = m.NewBoolVar("")
                 for p in range(k, len(slots)):
@@ -168,7 +190,10 @@ def solve_week(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week
     solver.parameters.max_time_in_seconds = seconds
     solver.parameters.num_workers = 8
     solver.parameters.random_seed = week
-    if solver.Solve(m) not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
+    status = solver.Solve(m)
+    if status == cp_model.INFEASIBLE:
+        return None, "No timetable is possible with these rules (check faculty start times, loads and rooms)."
+    if status not in (cp_model.OPTIMAL, cp_model.FEASIBLE):
         return None, "No timetable found in time. Press Auto-Generate again."
 
     chosen = {}

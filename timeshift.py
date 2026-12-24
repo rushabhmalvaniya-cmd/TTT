@@ -13,32 +13,27 @@ from db import DAYS, save_table, load_table, save_snapshot
 from loadmath import get_weeks, weekly_hours
 
 
-def build_time_slots(start_hhmm, num_slots, slot_mins, break_mode, break_after, break_mins):
-    """break_mode: "none" | "common" | "differ"
-    none   -> num_slots rows, no break
-    common -> num_slots rows + ONE break row (break_mins long) after `break_after` lectures, same for all divisions
-    differ -> num_slots + 1 equal rows; every division blanks out one of them as its own break
-    """
-    cur_dt = datetime.strptime(start_hhmm, "%H:%M")
-    active_slots, display_slots = [], []
-    break_label = None
-    rows = num_slots + 1 if break_mode == "differ" else num_slots
+FIXED_SLOTS = [
+    "08:05-08:55", "09:00-09:50", "09:55-10:45",
+    "10:50-11:40", "11:45-12:35", "12:40-01:30",
+    "01:35-02:25", "02:25-03:15", "03:15-04:05",
+]
 
-    for i in range(1, rows + 1):
-        end_dt = cur_dt + timedelta(minutes=slot_mins)
-        label = f"{cur_dt.strftime('%I:%M')}-{end_dt.strftime('%I:%M')}"
-        active_slots.append(label)
-        display_slots.append(label)
-        cur_dt = end_dt
 
-        if break_mode == "common" and i == break_after and i < num_slots:
-            brk_end = cur_dt + timedelta(minutes=break_mins)
-            break_label = f"{cur_dt.strftime('%I:%M')}-{brk_end.strftime('%I:%M')} (Break)"
-            display_slots.append(break_label)
-            cur_dt = brk_end
+def pretty_slot(label):
+    """'08:05-08:55' -> '8:05\nto\n8:55' (only for showing on screen and in Excel)."""
+    if "-" not in str(label):
+        return label
+    start, end = str(label).split("-", 1)
+    start, end = (t[1:] if t.startswith(("08", "09")) else t for t in (start, end))
+    return f"{start}\nto\n{end}"
 
-    return active_slots, display_slots, break_label
 
+def build_time_slots(start_hhmm=None, num_slots=6, slot_mins=None, break_mode="none", break_after=2, break_mins=None):
+    """Fixed college periods. With a break, one extra period is added and used as the break."""
+    rows = num_slots if break_mode == "none" else num_slots + 1
+    active_slots = FIXED_SLOTS[:rows]
+    return active_slots, list(active_slots), None
 def to_minutes(text):
     """'8:45' or '08:45-09:45' -> minutes of the day. Hours 1-6 are treated as PM."""
     m = re.match(r"\s*(\d{1,2})[:.](\d{2})", str(text))
@@ -792,7 +787,7 @@ def build_excel(tt_df, display_slots, break_label, selected_days, faculty_df=Non
 
         # Row 4 onwards: Time Slots
         for row, s in enumerate(display_slots, start=4):
-            ws.cell(row, 1, s)
+            ws.cell(row, 1, pretty_slot(s))
             if break_label and s == break_label:
                 ws.cell(row, 2, "— BREAK —")
                 ws.merge_cells(start_row=row, start_column=2, end_row=row, end_column=last_col)
@@ -837,33 +832,28 @@ def build_excel(tt_df, display_slots, break_label, selected_days, faculty_df=Non
 def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
     st.subheader("Shift Settings & Auto-Generate Master Timetable")
 
-    c1, c2, c3, c4 = st.columns(4)
+    c1, c2 = st.columns(2)
     with c1:
-        start_time = st.text_input("Start Time (HH:MM, 24h)", value="08:45")
+        n = int(st.number_input("Lectures/Day", min_value=4, max_value=9, value=6))
     with c2:
-        n = int(st.number_input("Lectures/Day", min_value=4, max_value=10, value=6))
-    with c3:
-        slot_mins = int(st.number_input("Slot Duration (mins)", min_value=30, max_value=120, value=60, step=15))
-    with c4:
         mode_label = st.radio("Break Mode", ["No Break", "Common Break", "Different Break per Division"])
     break_mode = {"No Break": "none", "Common Break": "common", "Different Break per Division": "differ"}[mode_label]
 
-    # A break always has at least 2 lectures before it and 2 after it
     if break_mode == "differ" and n < 5:
-        n = 5       # 4 lectures allow only one break position, so different breaks need 5
+        n = 5
         st.info("Different breaks need at least 5 lectures a day, so 5 is being used.")
+    if break_mode != "none" and n > 8:
+        n = 8
+        st.info("There are 9 periods and one is the break, so 8 lectures are being used.")
     allowed = list(range(2, n - 1))
-    break_after, break_mins = 2, 30
+    break_after = 2
     if break_mode == "common":
-        d1, d2 = st.columns(2)
-        with d1:
-            break_after = st.selectbox("Break after lecture #", allowed)
-        with d2:
-            break_mins = int(st.number_input("Break duration (mins)", min_value=10, max_value=60, value=30, step=5))
+        break_after = st.selectbox("Break after lecture #", allowed)
 
     active_slots, display_slots, break_label = build_time_slots(
-        start_time, n, slot_mins, break_mode, break_after, break_mins)
-    st.caption(f"Time Slots: `{' | '.join(display_slots)}`")
+        num_slots=n, break_mode=break_mode, break_after=break_after)
+    start_time = active_slots[0].split("-")[0]
+    st.caption("Time Slots: `" + " | ".join(active_slots) + "`")
 
     # Break settings handed to the generator, the grid and the rule checks
     sem_divs = []
@@ -873,6 +863,7 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
     cfg = {"blocked": {}, "split": {}, "min_before": 2}
     if break_mode == "common":
         cfg["split"] = {sd: break_after for sd in sem_divs}
+        cfg["blocked"] = {sd: active_slots[break_after] for sd in sem_divs}
     elif break_mode == "differ":
         for sd in sem_divs:
             k = BREAK_AFTER.get(sd, 2)
