@@ -696,7 +696,7 @@ def build_semester_html(sem_df, display_slots, break_label, selected_days, facul
                     padding: 5px 8px; text-align: center; vertical-align: middle; }
         .tt-table thead th { position: sticky; top: 0; height: 30px; z-index: 4; background: #1e293b; color: #ffffff; }
         .tt-table thead tr.div-row th { top: 41px; height: 26px; background: #334155; }
-        .tt-table .tt-slot, .tt-table .tt-corner { position: sticky; left: 0; min-width: 115px; white-space: nowrap;
+                .tt-table .tt-slot, .tt-table .tt-corner { position: sticky; left: 0; min-width: 115px; white-space: pre-line;
                     font-weight: 600; border-right: 2px solid #64748b; }
         .tt-table .tt-slot { background: #f8fafc; color: #334155; z-index: 3; }
         .tt-table thead th.tt-corner { z-index: 6; }
@@ -725,7 +725,7 @@ def build_semester_html(sem_df, display_slots, break_label, selected_days, facul
             html.append(f'<td colspan="{len(divs) * len(selected_days)}">— BREAK —</td></tr>')
             continue
 
-        html.append(f'<tr><td class="tt-slot">{s}</td>')
+        html.append(f'<tr><td class="tt-slot">{pretty_slot(s)}</td>')
         for day in selected_days:
             for i, d in enumerate(divs):
                 end = "tt-day-end" if i == len(divs) - 1 else ""
@@ -848,7 +848,8 @@ def render_timeshift_page(alloc_df, rooms_df, tt_df, faculty_df=None):
     allowed = list(range(2, n - 1))
     break_after = 2
     if break_mode == "common":
-        break_after = st.selectbox("Break after lecture #", allowed)
+        break_after = st.selectbox("Break after lecture #", allowed,
+                                   index=allowed.index(3) if 3 in allowed else 0)
 
     active_slots, display_slots, break_label = build_time_slots(
         num_slots=n, break_mode=break_mode, break_after=break_after)

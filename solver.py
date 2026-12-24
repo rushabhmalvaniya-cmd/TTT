@@ -43,26 +43,7 @@ def solve_week(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week
                           hrs=int(hrs), base=int(row["Weekly_Hours"]), rooms=rooms))
 
 
-    # Every division needs its own faculty in the first period
-    first, match = active_slots[0], {}
-
-    def assign(sd, seen):
-        for it in items:
-            f = it["fac"]
-            if it["sd"] != sd or f in seen or not T.can_teach(start.get(f, ""), first):
-                continue
-            seen.add(f)
-            if f not in match or assign(match[f], seen):
-                match[f] = sd
-                return True
-        return False
-
-    missing = [sd for sd in sorted({it["sd"] for it in items}) if not assign(sd, set())]
-    if missing:
-        late = sorted({f"{it['fac']} ({start.get(it['fac'])})" for it in items
-                       if not T.can_teach(start.get(it["fac"], ""), first)})
-        return None, (f"No faculty free at {first} for: {', '.join(missing)}. "
-                      f"Faculty starting later: {', '.join(late) or 'none'}")
+  
     
     m = cp_model.CpModel()
     days = range(len(DAYS))
@@ -100,7 +81,10 @@ def solve_week(alloc_df, rooms_df, active_slots, faculty_df=None, cfg=None, week
                 m.Add(b >= occ[p] - (occ[p - 1] if p else 0))
                 cost.append(30 * p * b)                         # start as early as possible
             m.Add(sum(begins) <= 1)                             # NO gap between lectures
-            cost.append(500 * (1 - occ[0]))                                  # every day starts at the first period
+            late = m.NewBoolVar("")
+            m.Add(occ[0] + occ[1] >= 1)                         # start at period 1, or one period later
+            m.Add(late >= 1 - occ[0])
+            cost.append(500 * late)                             # prefer starting at period 1
             if k is not None and 0 < k < len(slots):
                 after = m.NewBoolVar("")
                 for p in range(k, len(slots)):

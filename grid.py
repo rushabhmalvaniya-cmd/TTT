@@ -12,7 +12,7 @@ table { border-collapse: separate; border-spacing: 0; min-width: 100%; font: 12p
 th, td { border-right: 1px solid #e4e4e7; border-bottom: 1px solid #e4e4e7; text-align: center; }
 th { position: sticky; top: 0; z-index: 3; height: 30px; background: #18181b; color: #fafafa; padding: 0 8px; }
 tr.divs th { top: 31px; background: #3f3f46; }
-.time { position: sticky; left: 0; z-index: 2; background: #fafafa; font-weight: 600; white-space: nowrap; padding: 0 10px; }
+.time { position: sticky; left: 0; z-index: 2; background: #fafafa; font-weight: 600; white-space: pre-line; padding: 0 10px; }
 th.time { z-index: 4; background: #18181b; }
 .end { border-right: 3px solid #71717a; }
 .brk { background: #fef3c7; color: #92400e; font-weight: 700; letter-spacing: 2px; height: 26px; }
@@ -73,7 +73,8 @@ const { days, divs, rows, cells, selected, moves, brk, brkDays } = data;
 
     rows.forEach(({ slot, isBreak }) => {
         const tr = el("tr");
-        tr.appendChild(el("td", slot, "time"));
+        const shown = slot.split("-").map((t) => /^0[89]/.test(t) ? t.slice(1) : t);
+        tr.appendChild(el("td", shown.join(String.fromCharCode(10) + "to" + String.fromCharCode(10)), "time"));
         if (isBreak) {
             const td = el("td", "BREAK", "brk");
             td.colSpan = days.length * divs.length;
